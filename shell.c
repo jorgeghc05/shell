@@ -1,363 +1,303 @@
 /**
-UNIX Shell Project
+ * UNIX Shell Project
+ * * Asignatura: Sistemas Operativos
+ * Departamento: Arquitectura de Computadores - UMA
+ * * Alumno: Jorge García de Herrera Cortés 2ºE
+ * * Descripción: Implementación de un intérprete de comandos (Shell) básico
+ * con soporte para ejecución en primer/segundo plano, redirecciones de E/S
+ * mediante descriptores de archivos de UNIX, y control de trabajos asíncrono
+ * protegiendo las secciones críticas de la lista de tareas activos.
+ * * Compilación:
+ * $ gcc shell.c job_control.c -o Shell
+ * $ ./Shell          
+ **/
 
-Sistemas Operativos
-Grados I. Informatica, Computadores & Software
-Dept. Arquitectura de Computadores - UMA
-
-Some code adapted from "Fundamentos de Sistemas Operativos", Silberschatz et al.
-
-To compile and run the program:
-   $ gcc Shell_project.c job_control.c -o Shell
-   $ ./Shell          
-	(then type ^D to exit program)
-
-**/
-
-#include "job_control.h"   // remember to compile with module job_control.c 
+#include "job_control.h"   // Módulo de control de trabajos proporcionado
 #include <string.h>
+#include <fcntl.h>        // Necesario para las llamadas del sistema open()
 
-#define MAX_LINE 256 /* 256 chars per line, per command, should be enough. */
+#define MAX_LINE 256 /* Capacidad máxima de la línea de comandos */
 
-// -----------------------------------------------------------------------
-//                            MAIN          
-// -----------------------------------------------------------------------
+job *lista; // Lista global de trabajos en segundo plano y suspendidos
 
-job *lista;
 
-void manejador(int x){
-	// Recorra la lista -> waitpid NO BLOQUEANTE y proceder
-	
-	printf("Se recibió SIGCHLD\n"); // NO SE ACONSEJA usar printf en una señal
-	// MANEJADOR DE SIGCHLD ->
-	// recorrer todos los jobs en bg y suspendidos a ver
-	// qué les ha pasado: 
-	// SI MUERTOS-> quitar de la lista
-	// SI CAMBIAN DE ESTADO -> cambiar el job correspondiente
-	
-	int i, status, info, pid_wait; 
-    enum status status_res; /* status processed by analyze_status() */
-    job* jb;
-    
-	for (int i=1; i <= list_size(lista); i++)
-	{
-		jb = get_item_bypos(lista, i);
-        pid_wait = waitpid(jb->pgid, &status, 
-                          WNOHANG | WUNTRACED | WCONTINUED);
-        if (pid_wait == jb->pgid){ // A este jobs le ha pasado algo
-             status_res = analyze_status(status, &info);
-             // qué puede ocurrir?
-             // - EXITED
-             // - SIGNALED
-             // - SUSPENDED
-             // - CONTINUED
-             printf("[SIGCHLD] Wait realizado para trabajo en background: %s, pid=%i\n", jb->command, pid_wait);
-             /* Actuar según los posibles casos reportados por status
-                Al menos hay que considerar EXITED, SIGNALED, y SUSPENDED
-                En este ejemplo sólo se consideran los dos primeros */
-             if ( (status_res == SIGNALED) 
-                  || (status_res == EXITED) ) {
-                delete_job(lista, jb);
-                i--;/* Ojo! El siguiente ha ocupado la posicion de este en la lista */ 
-             }
-             if ( status_res == CONTINUED)
-              { jb->state = BACKGROUND; } // sOLO CAMBIAR DE ESTADO
-             if ( status_res == SUSPENDED)
-              { jb->state = STOPPED;} // SOLO CAMBIAR DE ESTADO
-        } 
-	}
-	
-	return;
+//                          MANEJADOR DE SEÑALES (SIGCHLD)
+
+void manejador(int x)
+{
+    int status, info, pid_wait;
+    enum status status_res;
+    job *jb;
+    job *prev = lista; // Puntero auxiliar para recorrido seguro
+
+    // Bloqueamos señales concurrentes en el manejador para evitar inconsistencias
+    block_SIGCHLD();
+
+    jb = lista->next;
+    while (jb != NULL)
+    {
+        // Monitorización asíncrona y no bloqueante de los hijos en la lista
+        pid_wait = waitpid(jb->pgid, &status, WUNTRACED | WCONTINUED | WNOHANG);
+
+        if (pid_wait == jb->pgid)
+        {
+            status_res = analyze_status(status, &info);
+
+            if (status_res == EXITED || status_res == SIGNALED)
+            {
+                // El proceso ha terminado: lo eliminamos de manera segura
+                job *to_delete = jb;
+                jb = jb->next;
+                prev->next = jb;
+                lista->pgid--; // Decrementamos el tamaño guardado en la cabeza
+                free(to_delete->command);
+                free(to_delete);
+            }
+            else if (status_res == SUSPENDED)
+            {
+                // El proceso se ha suspendido (p.ej. Ctrl+Z)
+                jb->state = STOPPED;
+                prev = jb;
+                jb = jb->next;
+            }
+            else if (status_res == CONTINUED)
+            {
+                // El proceso ha reanudado su ejecución en segundo plano
+                jb->state = BACKGROUND;
+                prev = jb;
+                jb = jb->next;
+            }
+        }
+        else
+        {
+            // Si no ha cambiado de estado, avanzamos normalmente
+            prev = jb;
+            jb = jb->next;
+        }
+    }
+
+    unblock_SIGCHLD();
 }
+
+
+//                            MAIN PROGRAM          
 
 int main(void)
 {
-	char inputBuffer[MAX_LINE]; /* buffer to hold the command entered */
-	int background;             /* equals 1 if a command is followed by '&' */
-	char *args[MAX_LINE/2];     /* command line (of 256) has max of 128 arguments */
-	// probably useful variables:
-	int pid_fork, pid_wait; /* pid for created and waited process */
-	int status;             /* status returned by wait */
-	enum status status_res; /* status processed by analyze_status() */
-	int info;				/* info processed by analyze_status() */
+    char inputBuffer[MAX_LINE];
+    int background;
+    char *args[MAX_LINE / 2 + 1];
+    int pid_fork, pid_wait;
+    int status, info;
+    enum status status_res;
 
-    lista = new_list("unalista");
-    job *nuevo; // Para almacenar un nuevo job
- 
-    signal(SIGCHLD, manejador);
- 
-	while (1)   /* Program terminates normally inside get_command() after ^D is typed*/
-	{   
-		terminal_signals(SIG_IGN); // INMUNIDAD ^c ^z
-		set_terminal(getpid());
-		
-		printf("COMMAND->");
-		fflush(stdout);
-		get_command(inputBuffer, MAX_LINE, args, &background);  /* get next command */
-		
-		char *file_in = NULL, *file_out = NULL;
+    // Inicialización del entorno del Shell
+    lista = new_list("Lista de Trabajos");
+    signal(SIGCHLD, manejador); // Registro del manejador asíncrono
+    ignore_terminal_signals();  // El Shell ignora las señales del terminal
+
+    while (1)
+    {
+        printf("COMMAND-> ");
+        fflush(stdout);
+        get_command(inputBuffer, MAX_LINE, args, &background);
+
+        if (args[0] == NULL) continue; // Línea vacía
+
+        // --- COMANDOS INTERNOS ---
+        
+        // Comando interno: exit
+        if (strcmp(args[0], "exit") == 0)
+        {
+            exit(0);
+        }
+
+        // Comando interno: jobs
+        if (strcmp(args[0], "jobs") == 0)
+        {
+            block_SIGCHLD();
+            if (empty_list(lista))
+            {
+                printf("No hay trabajos activos en segundo plano.\n");
+            }
+            else
+            {
+                print_job_list(lista);
+            }
+            unblock_SIGCHLD();
+            continue;
+        }
+
+        // Comando interno: fg
+        if (strcmp(args[0], "fg") == 0)
+        {
+            int pos = 1;
+            if (args[1] != NULL)
+            {
+                pos = atoi(args[1]);
+                if (pos <= 0)
+                {
+                    printf("Uso: fg [pos_trabajo]\n");
+                    continue;
+                }
+            }
+
+            block_SIGCHLD();
+            job *jb = get_item_bypos(lista, pos);
+            if (jb != NULL)
+            {
+                pid_t pgid = jb->pgid;
+                delete_job(lista, jb); // Lo extraemos de la lista temporalmente
+                unblock_SIGCHLD();
+
+                set_terminal(pgid);    // Cedemos el terminal al grupo del proceso
+                killpg(pgid, SIGCONT); // Despertamos el grupo por si estaba suspendido
+
+                // Espera bloqueante en primer plano
+                pid_wait = waitpid(pgid, &status, WUNTRACED);
+
+                set_terminal(getpid()); // Recuperamos el control del terminal
+
+                if (pid_wait > 0)
+                {
+                    status_res = analyze_status(status, &info);
+                    if (status_res == SUSPENDED)
+                    {
+                        // Si se vuelve a suspender, se guarda como STOPPED
+                        job *nuevo = new_job(pgid, args[0], STOPPED);
+                        block_SIGCHLD();
+                        add_job(lista, nuevo);
+                        unblock_SIGCHLD();
+                        printf("\nTrabajo [%d] suspendido en primer plano.\n", pos);
+                    }
+                }
+            }
+            else
+            {
+                unblock_SIGCHLD();
+                printf("Trabajo no encontrado en la posición %d.\n", pos);
+            }
+            continue;
+        }
+
+        // Comando interno: bg
+        if (strcmp(args[0], "bg") == 0)
+        {
+            int pos = 1;
+            if (args[1] != NULL)
+            {
+                pos = atoi(args[1]);
+                if (pos <= 0)
+                {
+                    printf("Uso: bg [pos_trabajo]\n");
+                    continue;
+                }
+            }
+
+            block_SIGCHLD();
+            job *jb = get_item_bypos(lista, pos);
+            if (jb != NULL && jb->state == STOPPED)
+            {
+                jb->state = BACKGROUND; // Modificamos el estado a segundo plano
+                killpg(jb->pgid, SIGCONT); // Enviamos señal de continuación
+                printf("Trabajo [%d] reanudado en segundo plano.\n", pos);
+            }
+            else
+            {
+                printf("Trabajo no válido o ya en ejecución.\n");
+            }
+            unblock_SIGCHLD();
+            continue;
+        }
+
+        // --- COMANDOS EXTERNOS ---
+        char *file_in = NULL;
+        char *file_out = NULL;
         parse_redirections(args, &file_in, &file_out);
-		
-		if(args[0]==NULL) continue;   // if empty command
 
-		/* Comando interno, built-in */
-		if (0 == strcmp(args[0],"hola")){
-			// hacemos algo
-			printf("Hola mundo cruel\n");
-			continue;
-		}
-		
-	    /*Comando interno (built-in)*/
-		if (0 == strcmp(args[0],"jobs")) {
-			/*Hago algo*/
-			block_SIGCHLD();			
-			print_job_list(lista);
-			unblock_SIGCHLD();
-			continue;
-		}
+        pid_fork = fork();
+        if (pid_fork < 0)
+        {
+            perror("Error en el fork");
+            exit(-1);
+        }
 
-		if (0 == strcmp(args[0],"cd")) {
-			if (NULL == args[1]){
-				fprintf(stderr, "Necesita un argumento\n");
-				continue;
-			}
-			if ( -1 == chdir(args[1])){
-				perror("error en cd");
-			}
-			continue;
-		}
+        if (pid_fork == 0)
+        {
+            /* PROCESO HIJO */
+            new_process_group(getpid()); // Creación de grupo independiente
 
-		if (0 == strcmp(args[0],"fg")) {
-			/*Averiguar pid_fork */
-			
-			int pid_fork, jobid; 
-			 
-			/* Posición del job en la lista */
-			if (args[1]==NULL) {
-				 jobid = 1; // Último que entró
-			} else {
-			 jobid = atoi(args[1]);
-			}				 
-			 
-			block_SIGCHLD(); //SECCIÓN crítica libre de SIGCHLD
-				job *j = get_item_bypos(lista, jobid);
-				
-				if (NULL == j){
-					fprintf(stderr, "Trabajo no encontrado\n");
-					unblock_SIGCHLD();
-					continue;
-				}
-				
-				pid_fork = j->pgid;
-				char* jobname = strdup(j->command);
-					 
-				// El proceso en primer plano no está en nuestra lista
-				delete_job(lista, j);
-			unblock_SIGCHLD();
+            if (!background)
+            {
+                set_terminal(getpid()); // Toma del terminal si es foreground
+            }
 
-			// SI está susp. se reanuda
-			killpg(pid_fork, SIGCONT);
-			
-			/* fg -> darle el terminal al hijo
-			 *       esperar en wait
-			 */
-			 set_terminal(pid_fork);
-			 // Esperar que muera el hijo o se suspenda
-			 pid_wait = 
-				waitpid(pid_fork, &status, WUNTRACED);
-				
-			 if (pid_wait == -1 ) {
-				 fprintf(stderr, "Algo pasó con el waitpid\n");
-			 } else {   
-				 // Analizar qué ha pasado
-				 status_res = analyze_status(status, &info);   
-				 
-				 if (status_res == EXITED){
-					 printf("El hijo %d murio con exit() y devolvió %d\n",
-							pid_fork, info);
+            restore_terminal_signals(); // Restauración de señales por defecto
 
-				 } else if (status_res == SIGNALED){
-					 printf("El hijo %d murio por la señal nº %d\n",
-						 pid_fork, info);
-				 } else if (status_res == SUSPENDED){
-					 printf("El hijo %d se suspendió\n", pid_fork);
-					 /* meter bg en lista */
-						// Nuevo nodo job -> nuevo job BACKGROUND
-						nuevo = new_job(pid_fork, 
-								jobname, 
-								STOPPED); //Nuevo nodo job
-						free(jobname);
-						
-					   // Meterlo en la lista
-					  block_SIGCHLD(); // Crear una sección crítica libre de SIGCHLD
-					  add_job(lista, nuevo);
-					  unblock_SIGCHLD();
-				 }  
-			 }
-				
-			set_terminal(getpid()); // PADRE RECUPERA TTY
-					
-			continue;
-		}
+            // Tarea 5: Tratamiento de Redirecciones mediante llamadas puras del sistema
+            if (file_in != NULL)
+            {
+                int fd_in = open(file_in, O_RDONLY);
+                if (fd_in < 0)
+                {
+                    perror("Error al abrir archivo de entrada");
+                    exit(-1);
+                }
+                dup2(fd_in, STDIN_FILENO);
+                close(fd_in);
+            }
 
-		if (0 == strcmp(args[0],"bg")) {
-				/* fg -> darle el terminal al hijo
-				 *       esperar en wait
-				 */
-				 int pid_fork, jobid; 
-				 
-				 /* Posición del job en la lista */
-				 if (args[1]==NULL) {
-					 jobid = 1; // Último que entró
-				 } else {
-					 jobid = atoi(args[1]);
-					 if (jobid == 0) {
-						 fprintf(stderr, "Argumento no válido\n");
-						 continue;
-					 }
-				 }				 
-				 
-				 block_SIGCHLD();
-					 job *j = get_item_bypos(lista, jobid);
-					 
-					 if (NULL == j){
-						fprintf(stderr, "Trabajo no encontrado\n");
-     					 unblock_SIGCHLD();
-						continue;
-					 }
-					 
-					 pid_fork = j->pgid; // pid de nuestro job
-					 char* jobname = strdup(j->command);
-					 
-					 j->state = BACKGROUND;
-					 
-					 // Si el proc. está suspendido -> reanudar
-					 killpg(pid_fork, SIGCONT);
-				 unblock_SIGCHLD();
-				 
-						
-				continue;
-		}
+            if (file_out != NULL)
+            {
+                // Se abre con permisos de escritura, creación y truncamiento (0644)
+                int fd_out = open(file_out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (fd_out < 0)
+                {
+                    perror("Error al abrir archivo de salida");
+                    exit(-1);
+                }
+                dup2(fd_out, STDOUT_FILENO);
+                close(fd_out);
+            }
 
-		/* the steps are:
-			 (1) fork a child process using fork()
-			 (2) the child process will invoke execvp()
-			 (3) if background == 0, the parent will wait, otherwise continue 
-			 (4) Shell shows a status message for processed command 
-			 (5) loop returns to get_commnad() function
-		*/
-		
-		/* Comandos externos */
-		pid_fork = fork(); // Comando externo
-		
-		if (pid_fork > 0) {
-			
-			new_process_group(pid_fork); // HIJO fuera
-			
-			/* PADRE = shell 	*/
-			if (background) {
-				/* practicamente nada */
-				/* meter bg en lista */
-				// Nuevo nodo job -> nuevo job BACKGROUND
-				nuevo = new_job(pid_fork, 
-				                args[0], 
-				                BACKGROUND); //Nuevo nodo job
-				
-				// Meterlo en la lista
-				block_SIGCHLD();
-				add_job(lista, nuevo);
-				unblock_SIGCHLD();
-				
-			} else {
-				/* fg -> darle el terminal al hijo
-				 *       esperar en wait
-				 */
-				 set_terminal(pid_fork);
-				 // Esperar que muera el hijo o se suspenda
-				 pid_wait = 
-				    waitpid(pid_fork, &status, WUNTRACED);
-				    
-				 if (pid_wait == -1 ) {
-					 fprintf(stderr, "Algo pasó con el waitpid\n");
-				 } else {   
-					 // Analizar qué ha pasado
-					 status_res = analyze_status(status, &info);   
-					 
-					 if (status_res == EXITED){
-						 printf("El hijo %d murio con exit() y devolvió %d\n",
-								pid_fork, info);
+            execvp(args[0], args);
+            perror("Error al ejecutar el comando (execvp)");
+            exit(-1);
+        }
+        else
+        {
+            /* PROCESO PADRE (SHELL) */
+            new_process_group(pid_fork);
 
-					 } else if (status_res == SIGNALED){
-						 printf("El hijo %d murio por la señal nº %d\n",
-							 pid_fork, info);
-					 } else if (status_res == SUSPENDED){
-						 printf("El hijo %d se suspendió\n", pid_fork);
-						 /* meter bg en lista */
-							// Nuevo nodo job -> nuevo job BACKGROUND
-							nuevo = new_job(pid_fork, 
-									args[0], 
-									STOPPED); //Nuevo nodo job
-					
-						   // Meterlo en la lista
-						   block_SIGCHLD(); // Crear una sección crítica libre de SIGCHLD
-						  add_job(lista, nuevo);
-						  unblock_SIGCHLD();
-				
-					 }  
-				 }
-				    
-				 // FALTA ANALIZAR status
-				set_terminal(getpid()); // PADRE RECUPERA TTY
-			}
-			
-			
-		} else if (0 == pid_fork) {
-			/* HIJO */
-			new_process_group(getpid()); // hijo se va 
-			
-			if (background) {
-				
-			} else {
-				/* fg->Coger el terminal */
-				set_terminal(getpid());
-			}
-			
-			terminal_signals(SIG_DFL); // pARA EL hijo
-			                           // señales por defecto
-			                           
-			/* Antes del exec hacer redirecciones */
-			if (file_out) {
-				/* Abrir fichero en escritura^*/
-				FILE* f = fopen(file_out, "w");
-				/* Hacer el dup */
-				if (f != NULL) {
-					dup2(fileno(f), STDOUT_FILENO);
-					fclose(f);
-				} else {
-					perror("error en redir. de salida");
-				}
-			}
+            if (background)
+            {
+                // Inserción segura protegiendo la sección crítica
+                job *nuevo = new_job(pid_fork, args[0], BACKGROUND);
+                block_SIGCHLD();
+                add_job(lista, nuevo);
+                unblock_SIGCHLD();
+                printf("Trabajo ejecutándose en segundo plano con PID: %d\n", pid_fork);
+            }
+            else
+            {
+                set_terminal(pid_fork); // Cedemos control de pantalla al hijo fg
+                pid_wait = waitpid(pid_fork, &status, WUNTRACED);
+                set_terminal(getpid()); // Recuperamos el terminal inmediatamente
 
-			if (file_in) {
-				/* Abrir fichero en lectura^*/
-				FILE* f = fopen(file_in, "r");
-				if (f != NULL) {
-					dup2(fileno(f), STDIN_FILENO);
-					fclose(f);
-				} else {
-					perror("error en redir. de entrada");
-				}
-			}
-			
-			/*exec*/ 
-			execvp(args[0], args);
-			// El exec del hijo falló
-			perror("Exec falló\n");
-			exit(EXIT_FAILURE);
-			
-		} else {
-			// fork falló
-		}
-
-	} // end while
+                if (pid_wait > 0)
+                {
+                    status_res = analyze_status(status, &info);
+                    if (status_res == SUSPENDED)
+                    {
+                        job *nuevo = new_job(pid_fork, args[0], STOPPED);
+                        block_SIGCHLD();
+                        add_job(lista, nuevo);
+                        unblock_SIGCHLD();
+                        printf("\nTrabajo retenido y movido a la lista de tareas.\n");
+                    }
+                }
+            }
+        }
+    }
+    return 0;
 }
